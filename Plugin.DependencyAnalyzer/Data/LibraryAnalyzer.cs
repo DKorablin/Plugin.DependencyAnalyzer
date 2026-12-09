@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Reflection;
 using AlphaOmega.Debug;
+using AlphaOmega.Debug.CorDirectory.Meta.Reader;
 using AlphaOmega.Debug.CorDirectory.Meta.Tables;
 using AlphaOmega.Debug.NTDirectory;
 using AlphaOmega.Reflection;
@@ -12,11 +13,21 @@ using SAL.Flatbed;
 
 namespace Plugin.DependencyAnalyzer.Data
 {
-	internal class LibraryAnalyzer
+	/// <summary>Builds the dependency tree of PE files</summary>
+	/// <remarks>
+	/// Managed references are resolved by the PEReader <see cref="AssemblyResolver"/> probing rules (folder, subfolders, shared frameworks)
+	/// extended with the exact version match and the GAC lookup.
+	/// Opened files are released (<see cref="AssemblyResolver.Reset"/>) at the end of every public operation, so analyzed files are not locked between operations.
+	/// </remarks>
+	internal class LibraryAnalyzer : AssemblyResolver
 	{
 		private readonly ITraceSource _trace;
 		private readonly String _localPath;
 		private readonly LibrarySearchType _searchType;
+		/// <summary>Options for every opened file: references of such file are resolved by this analyzer</summary>
+		private readonly PEReaderOptions _options;
+		/// <summary>Full paths of assemblies found in the GAC</summary>
+		private readonly HashSet<String> _gacPaths = new HashSet<String>(StringComparer.OrdinalIgnoreCase);
 
 		public Dictionary<String, Library> KnownLibraries { get; } = new Dictionary<String, Library>();
 
@@ -26,11 +37,19 @@ namespace Plugin.DependencyAnalyzer.Data
 			: this(trace, searchType)
 		{
 			_ = path ?? throw new ArgumentNullException(nameof(path));
+			path = Path.GetFullPath(path);//The resolver works with full paths. Paths of the start file and resolved files must be comparable (See: FindAssemblyInLoaded(String))
 			if(!File.Exists(path))
 				throw new FileNotFoundException("Library not found", path);
 
 			this._localPath = Path.GetDirectoryName(path);
-			this.StartLibrary = this.ReadLibrary(path, false);
+			try
+			{
+				this.StartLibrary = this.ReadLibrary(path, false);
+			} finally
+			{
+				this.Reset();
+			}
+
 			if(this.StartLibrary == null)
 				throw new FileLoadException("This file is unreadable", path);
 		}
@@ -51,6 +70,7 @@ namespace Plugin.DependencyAnalyzer.Data
 		{
 			this._trace = trace;
 			this._searchType = searchType;
+			this._options = new PEReaderOptions() { ResolveAssemblies = true, AssemblyResolver = this, };
 		}
 
 		public IEnumerable<Library> GetReferencedLibraries(Library parent)
@@ -69,6 +89,18 @@ namespace Plugin.DependencyAnalyzer.Data
 		/// <summary>Search for unreferenced assemblies in current folder</summary>
 		/// <returns>Stream of unreferenced libraries</returns>
 		public IEnumerable<Library> FindUnreferencedLibraries()
+		{
+			try
+			{
+				foreach(Library library in this.FindUnreferencedLibrariesI())
+					yield return library;
+			} finally
+			{//Runs when the enumeration is finished or the enumerator is disposed
+				this.Reset();
+			}
+		}
+
+		private IEnumerable<Library> FindUnreferencedLibrariesI()
 		{
 			IEnumerable<String> probing = Directory.EnumerateFiles(this._localPath, "*", SearchOption.TopDirectoryOnly);
 			foreach(String filePath in probing)
@@ -96,31 +128,48 @@ namespace Plugin.DependencyAnalyzer.Data
 
 		public void FindAllLibrariesInCurrentFolder()
 		{
-			IEnumerable<String> probing = Directory.EnumerateFiles(this._localPath, "*", SearchOption.TopDirectoryOnly);
-			foreach(String file in probing)
-				this.ReadLibrary(file, false);
+			try
+			{
+				IEnumerable<String> probing = Directory.EnumerateFiles(this._localPath, "*", SearchOption.TopDirectoryOnly);
+				foreach(String file in probing)
+					this.ReadLibrary(file, false);
+			} finally
+			{
+				this.Reset();
+			}
 		}
 
+		/// <summary>Opens the PE file and reads it with all references</summary>
+		/// <param name="filePath">Path to the PE file</param>
+		/// <param name="isSystem">File is stored in the shared location</param>
+		/// <returns>Read library or null if the file is not a valid PE file</returns>
 		private Library ReadLibrary(String filePath, Boolean isSystem)
 		{
-			Library library = null;
-			using(PEFile file = new PEFile(filePath, StreamLoader.FromFile(filePath)))
-				if(file.Header.IsValid)
-				{
-					library = new Library(file, isSystem);
-					Library loaded = this.FindAssemblyInLoaded(library.Name, library.Version);
-					if(loaded == null)
-					{
-						this.AddToLoaded(library);
-						if(file.ComDescriptor != null && !file.ComDescriptor.IsEmpty)
-							library.Reference = this.ReadReferences(file);
-						else if(file.Import.IsEmpty == false)//Native library
-							library.Reference = this.ReadImportTable(file);
-						else
-							library.Reference = new Library[] { };
-					} else
-						library = loaded;//We found library in different location. Ex: C:\Folder\My.dll & C:\Folder\My_.dll
-				}
+			using(PEFile file = new PEFile(filePath, StreamLoader.FromFile(filePath), this._options))
+				return this.ReadLibrary(file, isSystem);
+		}
+
+		/// <summary>Reads the opened PE file with all references</summary>
+		/// <param name="file">Opened PE file. It is not disposed here: the file can be owned by the resolver</param>
+		/// <param name="isSystem">File is stored in the shared location</param>
+		/// <returns>Read library or null if the file is not a valid PE file</returns>
+		private Library ReadLibrary(PEFile file, Boolean isSystem)
+		{
+			if(!file.Header.IsValid)
+				return null;
+
+			Library library = new Library(file, isSystem);
+			Library loaded = this.FindAssemblyInLoaded(library.Name, library.Version);
+			if(loaded != null)
+				return loaded;//We found library in different location. Ex: C:\Folder\My.dll & C:\Folder\My_.dll
+
+			this.AddToLoaded(library);
+			if(file.ComDescriptor != null && !file.ComDescriptor.IsEmpty)
+				library.Reference = this.ReadReferences(file);
+			else if(file.Import.IsEmpty == false)//Native library
+				library.Reference = this.ReadImportTable(file);
+			else
+				library.Reference = new Library[] { };
 			return library;
 		}
 
@@ -151,7 +200,7 @@ namespace Plugin.DependencyAnalyzer.Data
 					AssemblyName assembly = asmRef.AssemblyName;
 
 					Library lib = this.FindAssemblyInLoaded(assembly.Name, assembly.Version)
-						?? this.FindAssemblyInPath(rootFolder, assembly);
+						?? this.ResolveAssembly(asmRef);
 
 					if(lib == null)//Assembly not found. Adding empty reference
 					{
@@ -208,25 +257,54 @@ namespace Plugin.DependencyAnalyzer.Data
 				this.KnownLibraries.Add(library.Name, library);
 		}
 
-		private Library FindAssemblyInPath(String rootFolder, AssemblyName assembly)
+		/// <summary>Finds the referenced assembly using this resolver (see <see cref="GetProbingPaths"/> and <see cref="IsMatch"/>)</summary>
+		/// <param name="asmRef">Assembly reference from the file opened with <see cref="_options"/></param>
+		/// <returns>Read library or null if the assembly is not found</returns>
+		private Library ResolveAssembly(AssemblyRefRow asmRef)
 		{
-			IEnumerable<String> probing = Directory.EnumerateFiles(rootFolder, assembly.Name + ".dll", SearchOption.AllDirectories);
-			foreach(String filePath in probing)
-			{
-				Library refAssembly = Library.Load(filePath, false);
-				if(refAssembly != null && refAssembly.Assembly != null)
-				{
-					if(refAssembly.Equals(assembly))
-						return this.ReadLibrary(filePath, false);
-				}
-			}
+			PEFile resolved = new AssemblyRefReader(asmRef).File;//Calls this.Resolve(...) with the file that owns the reference
+			return resolved == null
+				? null
+				: this.ReadLibrary(resolved, this.IsSystemFile(resolved));
+		}
+
+		/// <summary>Probes the folder and subfolders of the requesting file, then the GAC, and then .NET shared frameworks</summary>
+		/// <remarks>
+		/// The GAC is probed before shared frameworks: .NET shared frameworks contain facades with the same identity as .NET Framework assemblies
+		/// (Ex: mscorlib, System 4.0.0.0 with the ECMA token), so .NET Framework references would be resolved to facades otherwise.
+		/// </remarks>
+		/// <inheritdoc/>
+		protected override IEnumerable<String> GetProbingPaths(AssemblyName reference, PEFile requestingFile)
+		{
+			foreach(String path in this.GetLocalProbingPaths(reference, requestingFile))
+				yield return path;
+
+			String gacPath = this.QueryGac(reference);
+			if(gacPath != null)
+				yield return gacPath;
+
+			foreach(String path in this.GetSharedFrameworkProbingPaths(reference))
+				yield return path;
+		}
+
+		/// <summary>Requires the exact referenced version (the built-in resolver accepts the same or newer version)</summary>
+		/// <inheritdoc/>
+		protected override Boolean IsMatch(AssemblyName reference, AssemblyRow definition)
+			=> base.IsMatch(reference, definition)
+				&& (reference.Version == null || definition.Version == reference.Version);
+
+		/// <summary>Searches for the assembly in the GAC</summary>
+		/// <param name="reference">Name of the referenced assembly</param>
+		/// <returns>Full path to the assembly in the GAC or null if not found</returns>
+		private String QueryGac(AssemblyName reference)
+		{
+			AssemblyName assembly = (AssemblyName)reference.Clone();//Reference is not changed by the hack below
+			if(assembly.CultureInfo != null && assembly.CultureInfo.LCID == CultureInfo.InvariantCulture.LCID)
+				assembly.CultureInfo = null;//HACK: There is a cultureless assembly in GAC
 
 			String path;
 			try
 			{
-				if(assembly.CultureInfo != null && assembly.CultureInfo.LCID == CultureInfo.InvariantCulture.LCID)
-					assembly.CultureInfo = null;//HACK: There is a cultureless assembly in GAC
-
 				path = AssemblyCache.QueryAssemblyInfo(assembly.FullName);
 			} catch(FileNotFoundException)
 			{
@@ -236,7 +314,24 @@ namespace Plugin.DependencyAnalyzer.Data
 				return null;
 			}
 
-			return this.ReadLibrary(path, true);
+			path = Path.GetFullPath(path);
+			this._gacPaths.Add(path);
+			return path;
+		}
+
+		/// <summary>Checks that the resolved assembly is stored in the shared location (GAC or .NET shared framework)</summary>
+		/// <param name="file">File returned by the resolver</param>
+		/// <returns>File is a system assembly</returns>
+		private Boolean IsSystemFile(PEFile file)
+		{
+			String path = file.Source;
+			if(this._gacPaths.Contains(path))
+				return true;
+
+			foreach(String folder in this.SharedFrameworkFolders)
+				if(path.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+					return true;
+			return false;
 		}
 
 		private Library FindLibraryInPath2(String rootFolder, String moduleName)

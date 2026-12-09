@@ -148,8 +148,8 @@ namespace Plugin.DependencyAnalyzer.UI.Graph
 
 			foreach(String filePath in filesPath)
 			{
-				LibraryAnalyzer analyzer = new LibraryAnalyzer(this.Plugin.Trace, filePath, this.Plugin.Settings.SearchType);
-				this.FillAssemblies(analyzer.GetReferencedLibraries(this.SelectedObject.Library));
+				using(LibraryAnalyzer analyzer = new LibraryAnalyzer(this.Plugin.Trace, filePath, this.Plugin.Settings.SearchType))
+					this.FillAssemblies(analyzer.GetReferencedLibraries(this.SelectedObject.Library));
 			}
 		}
 

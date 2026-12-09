@@ -59,7 +59,7 @@ namespace Plugin.DependencyAnalyzer.Data
 		/// <returns>Loaded file or null if PE file not found</returns>
 		public static Library Load(String filePath, Boolean isFromGac)
 		{
-			using(PEFile file = new PEFile(filePath, StreamLoader.FromFile(filePath)))
+			using(PEFile file = new PEFile(filePath, StreamLoader.FromFile(filePath), null))
 				return file.Header.IsValid
 					? new Library(file, isFromGac)
 					: null;
@@ -126,7 +126,7 @@ namespace Plugin.DependencyAnalyzer.Data
 		/// <summary>Opens PE file reader instance</summary>
 		/// <returns>Opened instance</returns>
 		public PEFile OpenPE()
-			=> new PEFile(this.Path, StreamLoader.FromFile(this.Path));
+			=> new PEFile(this.Path, StreamLoader.FromFile(this.Path), null);
 
 		/// <summary>Serialization constructor</summary>
 		/// <param name="info">Serialization Information</param>
